@@ -1,0 +1,10 @@
+# Secrets and local config - never commit these
+.env
+.demo-credentials.json
+.demo-credentials.json.tmp
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
