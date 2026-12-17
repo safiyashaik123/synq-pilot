@@ -2,9 +2,12 @@
 
 Everything marked 'integration' talks to a REAL PostgreSQL database named by
 TEST_DATABASE_URL. That database is wiped and rebuilt at the start of a test session,
-so it must be a throwaway database, never your dev database. Safety rails:
+so it must be a throwaway database, never your dev database. Safety rails
+(see check_test_database_safety in scripts/common.py):
   * its name must end in "_test"
-  * its name must differ from the database named in DATABASE_URL
+  * it must not be the same database as DATABASE_URL or DATABASE_URL_DIRECT
+    (a pooled and a direct URL of one Neon database count as the same), nor share their name
+  * a remote host is refused unless ALLOW_REMOTE_TEST_DATABASE=1 is also set
 Tests that do not request the database (tests/test_unit.py) run without any setup:
     python -m pytest -m "not integration"
 """
@@ -22,7 +25,7 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from app.main import create_app
 from migrate import apply_pending, load_migrations
-from scripts.common import ROSTER, hash_token, load_env_file
+from scripts.common import ROSTER, ConfigError, check_test_database_safety, hash_token, load_env_file
 
 
 def pytest_collection_modifyitems(items):
@@ -54,11 +57,15 @@ def db_url():
     if not url:
         pytest.fail("TEST_DATABASE_URL is not set. Add it to .env (see .env.example); "
                     "it must point at a throwaway database whose name ends in _test.", pytrace=False)
+    try:  # the suite WIPES this database, so be strict about what it is
+        check_test_database_safety(
+            url,
+            {"DATABASE_URL": os.environ.get("DATABASE_URL"),
+             "DATABASE_URL_DIRECT": os.environ.get("DATABASE_URL_DIRECT")},
+            allow_remote=os.environ.get("ALLOW_REMOTE_TEST_DATABASE") == "1")
+    except ConfigError as exc:
+        pytest.fail("Refusing to run: %s" % exc, pytrace=False)
     name = _database_name(url)
-    dev_url = os.environ.get("DATABASE_URL")
-    if not name.endswith("_test") or (dev_url and name == _database_name(dev_url)):
-        pytest.fail("Refusing to run: TEST_DATABASE_URL must name a database ending in '_test' "
-                    "that is not your development database.", pytrace=False)
     _ensure_database_exists(url, name)
     with psycopg.connect(url, autocommit=True) as conn:
         conn.execute("DROP SCHEMA public CASCADE")
@@ -131,6 +138,29 @@ def extra_credential(db_url, tokens):
     with psycopg.connect(db_url, autocommit=True) as conn:
         for key_hash in created:
             conn.execute("DELETE FROM api_credentials WHERE key_hash = %s", (key_hash,))
+
+
+@pytest.fixture
+def fresh_database(db_url):
+    """Factory for a brand-new EMPTY database on the same server (no tables, no migrations),
+    dropped after the test. Skips the test if the database user may not create databases."""
+    created = []
+    admin_url = make_conninfo(db_url, dbname="postgres")
+
+    def make():
+        name = "synq_fresh_%s_test" % secrets.token_hex(4)
+        try:
+            with psycopg.connect(admin_url, autocommit=True) as admin:
+                admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+        except psycopg.errors.InsufficientPrivilege:
+            pytest.skip("this database user may not create databases")
+        created.append(name)
+        return make_conninfo(db_url, dbname=name)
+
+    yield make
+    with psycopg.connect(admin_url, autocommit=True) as admin:
+        for name in created:
+            admin.execute(sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(name)))
 
 
 @pytest.fixture(scope="session")

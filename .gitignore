@@ -1,7 +1,9 @@
 # Secrets and local config - never commit these
 .env
-.demo-credentials.json
-.demo-credentials.json.tmp
+.env.*
+!.env.example
+.demo-credentials*
+*credentials*.json
 
 # Python
 .venv/

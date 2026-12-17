@@ -5,18 +5,28 @@ A small Python service for a manufacturer's procurement team. It ingests a messy
 documents) and answers **"What are the payment terms?"** with the exact source line, or says
 plainly that it cannot answer.
 
-Status: Stages 1 and 2 (database, API, tests, fixture replay). Docker, Neon deployment, the
-operations note and the video script come in later stages and are not in this README yet.
+## Status: what is done and what is not
+
+| | State |
+|---|---|
+| API, database, migrations, fixture replay, tests | Done. Tested locally on PostgreSQL 16 (Python 3.11, 3.12 and 3.13) |
+| Container files (`Dockerfile`, `.dockerignore`) | Written and checked by tests. **The image has not been built yet**: no Docker daemon was available |
+| Tested against Neon | **Not yet** |
+| Deployed to Render | **Not yet** |
+
+The deployment sections below are instructions for steps that have not been performed.
 
 ## Architecture
 
 ```
 events.jsonl --> scripts/replay_fixture.py --HTTP--> app/main.py (FastAPI, sync endpoints)
-                                                       |-- auth.py     bearer token -> sha256 -> api_credentials row -> (company, role)
-                                                       |-- schemas.py  strict validation, sanitized errors
-                                                       |-- events.py   POST /events: ONE transaction per request
-                                                       |-- answers.py  POST /answers: latest revision first, then visibility
-                                                       `-- database.py small psycopg pool (autocommit, no prepared statements)
+                                                       |-- config.py          validated settings, one-line errors
+                                                       |-- logging_config.py  scrubs secrets from every log line
+                                                       |-- auth.py            bearer token -> sha256 -> api_credentials row -> (company, role)
+                                                       |-- schemas.py         strict validation, sanitized errors
+                                                       |-- events.py          POST /events: ONE transaction per request
+                                                       |-- answers.py         POST /answers: latest revision first, then visibility
+                                                       `-- database.py        small psycopg pool (autocommit, no prepared statements)
 PostgreSQL: companies, api_credentials, events (append-only log), documents (current state only)
 ```
 
@@ -28,18 +38,70 @@ PostgreSQL: companies, api_credentials, events (append-only log), documents (cur
 cd C:\dev\synq-pilot
 py -3.11 -m venv .venv
 .\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
+python -m pip install -r requirements-dev.txt     # app + tests + replay script (production uses requirements.txt only)
 
-# databases: one for development, one throwaway for tests
+# one database for development, one throwaway database for tests
 & "C:\Program Files\PostgreSQL\18\bin\psql.exe" -U postgres -c "CREATE DATABASE synq_dev;" -c "CREATE DATABASE synq_test;"
 
 Copy-Item .env.example .env
-notepad .env          # fill in the password on all three URL lines
+notepad .env                    # fill in the password on all three URL lines
 
-python scripts\migrate.py
-python scripts\seed_credentials.py      # prints six tokens once and saves .demo-credentials.json (git-ignored)
-python scripts\verify_stage1.py         # expect: 39 passed, 0 failed
+python scripts\migrate.py       # apply the migrations
+python scripts\seed_credentials.py        # creates six credentials; tokens go to .demo-credentials.json (git-ignored)
+python scripts\verify_stage1.py           # expect: 0 failed
 ```
+
+## Configuration
+
+Read from environment variables; for local work a `.env` file (git-ignored) supplies them. A real
+environment variable always wins over the file. `SYNQ_ENV_FILE` names a different file to read
+(for example a git-ignored `.env.neon`).
+
+| Variable | Used by | Meaning |
+|---|---|---|
+| `DATABASE_URL` | the web app | Connection string. On Neon: the **pooled** string (host contains `-pooler`) |
+| `DATABASE_URL_DIRECT` | migrate, seed, verify | Connection string. On Neon: the **direct** string. A `-pooler` host is **refused** |
+| `TEST_DATABASE_URL` | tests only | A throwaway database whose name ends in `_test` (it is wiped) |
+| `POOL_MAX_SIZE` | the web app | Optional, 1 to 50, default 10 |
+| `POOL_TIMEOUT_SECONDS` | the web app | Optional, 0.5 to 60, default 10 |
+| `PORT` | the container | Port to listen on (hosting platforms set it), default 8000 |
+| `SYNQ_ENV_FILE` | everything | Optional: read this file instead of `.env` |
+| `ALLOW_REMOTE_TEST_DATABASE` | tests only | Set to `1` only if the tests should wipe a **remote** database |
+
+A remote database URL must contain `sslmode=require` (Neon's own strings do). A mistake in any setting
+stops the server with one line, for example `Configuration error: POOL_MAX_SIZE must be a whole number
+between 1 and 50.`, never a stack trace and never the value that was wrong.
+
+### Pooled or direct connection?
+
+- **The running app uses the pooled connection** (Neon's PgBouncer in transaction mode): many web requests
+  share few database connections. The app is written for it: every transaction uses only
+  transaction-scoped features (`pg_advisory_xact_lock`, `BEGIN ... COMMIT`), never session state, and prepared
+  statements are switched off.
+- **Migrations and admin scripts use the direct connection**, as Neon recommends. The scripts refuse a
+  pooled host, so the wrong string cannot be used by accident.
+- Neon scales idle databases to zero. The pool tests each connection before handing it out and replaces a
+  stale one, so the first request after an idle period is slower but succeeds.
+
+## Scripts and their safety rules
+
+```powershell
+python scripts\migrate.py [--status]
+python scripts\seed_credentials.py [--output FILE] [--rotate] [--show-tokens]
+python scripts\verify_stage1.py [--credentials FILE] [--read-only]
+python scripts\replay_fixture.py --base-url http://127.0.0.1:8000 [--credentials FILE]
+```
+
+- `migrate.py`: each migration runs in its own transaction together with the record that it was applied; a
+  failure rolls both back. Editing an applied migration is refused (checksum).
+- `seed_credentials.py`: only SHA-256 hashes go into the database. Tokens are written to a file (owner-only
+  permissions where supported) and **are not printed** unless you pass `--show-tokens`. A **remote** database
+  requires `--output`. Inside the project the file must be called `.demo-credentials*.json` (git-ignored); any
+  name works outside the project folder. An existing file is never replaced unless you pass `--rotate`.
+- `verify_stage1.py`: against a **remote** database it automatically runs read-only and never compares with
+  your local credentials file.
+- Every database message these scripts print is scrubbed, and a remote host is shown only as
+  `remote host (pooled)` or `remote host (direct)`.
 
 ## Run the API and replay the fixture
 
@@ -68,13 +130,29 @@ line 11  alder_feed  evt-009  -> 201 applied
 line 12  alder_feed  evt-010  -> 409 revision_conflict
 ```
 
-Re-running it is safe: every earlier event comes back as `retry`, and line 12 is a 409 again.
+Re-running is safe: every earlier event comes back as `retry`, and line 12 is a 409 again.
 For a clean run, empty the tables: `TRUNCATE events, documents RESTART IDENTITY;`.
+
+## Health endpoints (no token needed)
+
+| Endpoint | Meaning | Response |
+|---|---|---|
+| `GET /health` | The process is up. Never touches the database | `200 {"status":"ok"}` |
+| `GET /ready` | Can serve: reads the database, so it also fails if the migrations were never applied. Gives up after 2 seconds | `200 {"status":"ready"}` or `503 {"status":"unavailable"}` |
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:8000/health
+Invoke-RestMethod http://127.0.0.1:8000/ready
+```
+
+Both bodies are fixed, so they reveal nothing. When `/ready` fails, the server log shows only the error class
+and code (for example `readiness check failed: UndefinedTable sqlstate=42P01` means "not migrated").
+Every other endpoint needs a token; `/docs` and `/openapi.json` are switched off.
 
 ## API
 
-All endpoints need `Authorization: Bearer <token>`. Replace the placeholders below with a real
-token from your own `.demo-credentials.json`; never paste real tokens into documents or chat.
+All other endpoints need `Authorization: Bearer <token>`. Replace the placeholders below with a real token from
+your own credentials file; never paste real tokens into documents or chat.
 
 ```powershell
 $h = @{ Authorization = "Bearer <FEED_TOKEN>" }
@@ -117,22 +195,80 @@ token, 403 wrong role, 409 conflicts, 413 body over 1 MB, 422 validation, 503 da
 ## Tests
 
 ```powershell
-python -m pytest -m "not integration"     # 106 fast tests, no database needed (validation, evidence extraction)
-python -m pytest -m integration           # the 83 tests that use a real PostgreSQL
-python -m pytest                          # everything: 189 tests (the 83 integration tests need TEST_DATABASE_URL, a real PostgreSQL)
-python -m pytest tests\test_concurrency.py -s    # concurrency only, prints the real status counts
+python -m pytest -m "not integration"     # 248 tests, no database needed
+python -m pytest -m integration           # 103 tests on a real PostgreSQL (needs TEST_DATABASE_URL)
+python -m pytest                          # everything: 351 tests
+python -m pytest tests\test_concurrency.py -s    # prints the real status counts of the race tests
 ```
 
-The integration tests use a **real PostgreSQL**; the concurrency tests also use a **real uvicorn
-server and real threads/connections**. `TEST_DATABASE_URL` must name a database ending in `_test`
-that differs from `DATABASE_URL`; the suite refuses to run otherwise because it wipes that database.
+The integration tests use a **real PostgreSQL**; the concurrency tests also use a **real uvicorn server and real
+threads and connections**. Some tests start the real scripts and a real server as separate processes.
+
+The suite **wipes** `TEST_DATABASE_URL`, so it refuses to run unless that database: ends in `_test`; is not the
+same database as `DATABASE_URL` or `DATABASE_URL_DIRECT` (a pooled and a direct URL of one Neon database count as the
+same) and does not share their name; and is on a local host (unless `ALLOW_REMOTE_TEST_DATABASE=1`). Some tests create
+and drop their own empty databases; the database user needs the CREATEDB right for those (they skip otherwise).
+
+## Container
+
+The `Dockerfile` builds a production image: Python 3.11, non-root user, runtime requirements only, `app/`, `scripts/`
+and `migrations/` copied in (never `.env`, credentials, tests or `.git`), one worker, port from `$PORT`, a `/health`
+healthcheck. It contains no secret; `DATABASE_URL` is supplied when the container runs. Migrations are **not** run on
+start-up.
+
+**This image has not been built yet.** The tests check the Dockerfile statically and run the exact folder layout
+and start command it describes, but only a real `docker build` proves the build works. With Docker Desktop installed:
+
+```powershell
+docker build -t synq-pilot .
+
+# run it against your local PostgreSQL (inside the container, "localhost" is the container itself)
+docker run --rm -p 8000:8000 -e DATABASE_URL="postgresql://postgres:<PASSWORD>@host.docker.internal:5432/synq_dev" synq-pilot
+
+# apply migrations from the same image (a separate, deliberate step)
+docker run --rm -e DATABASE_URL_DIRECT="postgresql://postgres:<PASSWORD>@host.docker.internal:5432/synq_dev" synq-pilot python scripts/migrate.py
+```
+
+Type the password yourself; do not save these commands with the password in them.
+
+## Deploying to Neon and Render (planned, not yet performed)
+
+The steps below have **not** been run. Render's free tier is chosen because it needs no card and builds from a
+Dockerfile in its cloud, so Docker Desktop is not required. It sleeps after about 15 idle minutes and takes about a
+minute to wake: open `/health` before any demo. Whether a free instance may use the **Docker** language is not
+confirmed; check the option when creating the service.
+
+1. **Neon project.** Create a free project. In the dashboard's *Connect* dialog copy the **pooled** and the **direct**
+   connection strings (the pooled one has `-pooler` in its host). Never paste them into chat, a README or a screenshot.
+2. **Keep Neon strings out of `.env`.** Create a git-ignored `.env.neon` with `DATABASE_URL_DIRECT=` (direct string)
+   and `DATABASE_URL=` (pooled string), then in PowerShell: `$env:SYNQ_ENV_FILE = ".env.neon"`.
+   Run `Remove-Item Env:SYNQ_ENV_FILE` to go back to local work.
+3. **Migration rehearsal on a disposable branch.** Create a Neon branch (for example `rehearsal`) and put *its* direct
+   string in `.env.neon`. Then:
+   `python scripts\migrate.py --status`, `python scripts\migrate.py`, `python scripts\migrate.py` (second run says
+   nothing to do), `python scripts\verify_stage1.py` (read-only automatically). Delete the branch afterwards.
+4. **Real database.** Put the main branch's direct string in `.env.neon`, run `python scripts\migrate.py`, then
+   `python scripts\seed_credentials.py --output .demo-credentials.neon.json`.
+5. **Render web service.** Connect the private Git repository, choose the Docker language, instance type Free, health
+   check path `/health`. Add one environment variable, `DATABASE_URL`, with the **pooled** string. No other secret is
+   needed: the service stores only token hashes.
+6. **Check it.** `Invoke-RestMethod https://<service>.onrender.com/health`, then `/ready` (this proves it can read Neon),
+   then
+   `python scripts\replay_fixture.py --base-url https://<service>.onrender.com --credentials .demo-credentials.neon.json`.
+
+### Stopping a bad release without losing data
+
+The service keeps no data of its own: every ingested event is in Neon. To stop a bad release, redeploy the previous
+version in Render (its *Rollback* option) or suspend the service; both leave the database untouched, and feed senders
+simply retry (retries are safe). Migrations only ever add; never edit an applied migration. If a migration itself is
+wrong, fix it with a new numbered file.
 
 ## Design decisions (and why)
 
 - **One transaction per event, guarded by a transaction-scoped advisory lock on (company, document).**
   The first event for a document has no row to lock, so a row lock is not enough. `pg_advisory_xact_lock`
   is released automatically at COMMIT/ROLLBACK and needs no session state, so it is safe behind PgBouncer
-  transaction pooling (Neon's pooled endpoint). Relies on the default READ COMMITTED isolation.
+  transaction pooling. It relies on the default READ COMMITTED isolation.
 - **Database as a second line of defence.** `UNIQUE (company_id, event_id)`, a partial unique index allowing
   one canonical event per (company, document, revision), CHECK constraints on document shape, and
   `WHERE current_revision < new` on the document update. If the locking were ever wrong, the database refuses.
@@ -142,25 +278,29 @@ that differs from `DATABASE_URL`; the suite refuses to run otherwise because it 
 - **`documents` stores only the latest revision.** Older revisions cannot be returned by accident.
   `/answers` still applies "latest first, visibility second" explicitly.
 - **Withdrawal = tombstone row with no content**, so a delayed lower revision is `stale` and cannot revive it.
-- **Same event_id, different documents is a 409,** since event_id is unique per company.
 - **Strict validation:** booleans, floats and strings are not integers; duplicate JSON keys, NaN, NUL characters
   and unknown fields are rejected; validation errors never echo submitted values.
 - **Evidence line must match in full:** `Payment terms: net N days.` Exact case and spacing, ASCII digits,
   N > 0. Leading zeros are accepted (`030` means 30).
+- **Liveness and readiness are separate**, so a database outage cannot make the platform restart a healthy app,
+  and a deployment on an unmigrated database is visible at once.
 - **Sync endpoints, plain SQL, tiny pool.** Easy to follow and no event-loop pitfalls on Windows.
-- **No `/docs` or `/openapi.json`:** every endpoint is behind a token.
 
 ## Security notes
 
-- Only SHA-256 hashes of tokens are stored. Tokens are printed once at seeding.
+- Only SHA-256 hashes of tokens are stored. Tokens are not printed by default.
 - Company and role come from the credential row, never from the request.
-- Logs contain only error class names and SQLSTATE codes: no bodies, headers, tokens, excerpts or SQL.
-- `.env` and `.demo-credentials.json` are git-ignored. Rotate with `python scripts\seed_credentials.py --rotate`.
+- Every log line and printed database message is scrubbed of database URLs, passwords, server host names and
+  tokens. Our own code logs only error class names and SQLSTATE codes: no bodies, headers, excerpts or SQL.
+- `.env`, `.env.*` (except `.env.example`) and `.demo-credentials*` are git-ignored and excluded from the container.
+- Remote databases require SSL; migrations and scripts refuse a pooled connection; the test suite refuses any
+  database that could be a real one.
 
 ## Known limitations
 
 - No rate limiting, token expiry, or audit trail of reads.
 - `/answers` supports exactly one question, by design.
-- The Alder-finance and Alder-operations answers for the same supplier can differ (finance sees a conflict,
+- The Alder finance and operations answers for the same supplier can differ (finance sees a conflict,
   operations sees 30 days). That follows the visibility rules and leaks nothing, but is worth explaining to users.
-- Deployment (Docker, Neon, smoke check, migration rehearsal) and the operations note are not written yet.
+- Not yet done: the Docker image build, any Neon test, any Render deployment, the operations note, and the
+  written smoke-check evidence.

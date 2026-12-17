@@ -1,19 +1,25 @@
 """Verify Stage 1: migrations applied, schema present, constraints really enforce
 the rules, and the six credentials exist (hashed) with the right company and role.
 
-    python scripts\\verify_stage1.py
+    python scripts\\verify_stage1.py                         local database, default credentials file
+    python scripts\\verify_stage1.py --credentials FILE      compare the tokens in FILE with the database
+    python scripts\\verify_stage1.py --read-only             skip the constraint experiments
 
-Read-only in effect: the constraint experiments run inside a transaction that is
-ALWAYS rolled back, so no test rows are left behind. Exit code 0 = everything passed.
+Normally the constraint experiments run inside a transaction that is ALWAYS rolled back, so
+no test rows are left behind. Against a REMOTE database (Neon) the script switches to
+read-only automatically and writes nothing at all. Exit code 0 = everything passed.
 """
+import argparse
 import json
 import sys
+from pathlib import Path
 
 import psycopg
 from psycopg import errors
 from psycopg.types.json import Jsonb
 
-from common import CREDENTIALS_FILE, ROSTER, describe_url, get_direct_database_url, hash_token
+from common import (CREDENTIALS_FILE, ROSTER, describe_url, get_direct_database_url, hash_token,
+                    is_local_url, safe_text)
 from migrate import load_migrations
 
 EXPECTED_TABLES = {"schema_migrations", "companies", "api_credentials", "events", "documents"}
@@ -183,7 +189,7 @@ def check_constraints_behave(conn):
                      cred_sql, (a, "x_one", "feed", b"\x02" * 32))
 
 
-def check_credentials(conn):
+def check_credentials(conn, credentials_path, explicit):
     print("\n-- Credentials")
     companies = {r[0]: r[1] for r in conn.execute("SELECT slug, name FROM companies")}
     check("companies are exactly alder and birch", set(companies) == {"alder", "birch"}, str(sorted(companies)))
@@ -199,23 +205,38 @@ def check_credentials(conn):
         ok = row is not None and row[1] == slug and row[2] == role and row[3] == 32
         check("%-22s -> company=%s role=%s, 32-byte hash" % (identity, slug, role), ok, "missing or wrong mapping")
 
-    if CREDENTIALS_FILE.exists():
+    if credentials_path is None:
+        print("SKIP  no credentials file to compare (pass --credentials FILE to check the tokens against the database)")
+    elif not credentials_path.exists():
+        if explicit:  # you named a file and it is not there: that is a failure
+            check("credentials file %s exists" % credentials_path.name, False, "not found")
+        else:
+            print("SKIP  %s not found (fine if you saved the tokens elsewhere)" % credentials_path.name)
+    else:
         try:
-            saved = json.loads(CREDENTIALS_FILE.read_text(encoding="utf-8"))
+            saved = json.loads(credentials_path.read_text(encoding="utf-8"))
             ok = all(identity in by_identity and by_identity[identity][4] == hash_token(info["token"])
                      for identity, info in saved.items()) and len(saved) == 6
         except (ValueError, KeyError, TypeError):
             ok = False
-        check("%s tokens hash to the values stored in the database" % CREDENTIALS_FILE.name, ok,
-              "file is out of date; run seed_credentials.py --rotate")
-    else:
-        print("SKIP  %s not found (fine if you saved the tokens elsewhere)" % CREDENTIALS_FILE.name)
+        check("%s tokens hash to the values stored in the database" % credentials_path.name, ok,
+              "file does not match; run seed_credentials.py --rotate")
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--credentials", type=Path, help="credentials file to compare with the database")
+    parser.add_argument("--read-only", action="store_true", help="do not run the constraint experiments")
+    args = parser.parse_args()
+
     url = get_direct_database_url()
+    remote = not is_local_url(url)
+    read_only = args.read_only or remote
+    # The default credentials file belongs to the LOCAL database, so it is never compared with a remote one.
+    credentials_path = args.credentials or (None if remote else CREDENTIALS_FILE)
     migrations = load_migrations()
     print("Database: %s" % describe_url(url))
+    print("Mode:     %s" % ("read-only (nothing is written)" if read_only else "full (experiments are rolled back)"))
     try:
         with psycopg.connect(url, autocommit=True) as conn:
             print("Server:   PostgreSQL %s" % conn.execute("SHOW server_version").fetchone()[0])
@@ -223,12 +244,13 @@ def main():
                 print("schema_migrations table not found. Run  python scripts\\migrate.py  first.")
                 return 1
             check_structure(conn, migrations)
-            check_credentials(conn)
-            # force_rollback=True: the experiments below can never leave data behind.
-            with conn.transaction(force_rollback=True):
-                check_constraints_behave(conn)
+            check_credentials(conn, credentials_path, explicit=args.credentials is not None)
+            if not read_only:
+                # force_rollback=True: the experiments below can never leave data behind.
+                with conn.transaction(force_rollback=True):
+                    check_constraints_behave(conn)
     except psycopg.OperationalError as exc:
-        print("Could not connect to the database: %s" % str(exc).strip().splitlines()[-1])
+        print("Could not connect to the database: %s" % safe_text(str(exc).strip().splitlines()[-1]))
         return 2
     failed = results.count(False)
     print("\n%d passed, %d failed" % (len(results) - failed, failed))

@@ -9,7 +9,8 @@ Rules this runner enforces:
     all of its SQL succeeded; if anything fails, both are rolled back.
   * A transaction-scoped advisory lock stops two runners from migrating at once.
   * A migration file that was edited after being applied is refused (checksum).
-  * Use the DIRECT (non-pooled) connection for this script.
+  * It uses DATABASE_URL_DIRECT and REFUSES a pooled connection (host name containing
+    '-pooler'), because Neon says migrations belong on the direct connection.
 """
 import argparse
 import hashlib
@@ -18,7 +19,7 @@ import sys
 
 import psycopg
 
-from common import MIGRATIONS_DIR, describe_url, get_direct_database_url
+from common import MIGRATIONS_DIR, describe_url, get_direct_database_url, safe_text
 
 MIGRATION_LOCK_KEY = 7270001  # any constant; only the migration runner uses it
 NAME_RE = re.compile(r"^(\d{4})_[a-z0-9_]+\.sql$")
@@ -101,7 +102,7 @@ def apply_pending(conn, migrations):
                     (migration["version"], migration["filename"], migration["checksum"]),
                 )
         except psycopg.Error as exc:
-            reason = exc.diag.message_primary or str(exc)
+            reason = safe_text(exc.diag.message_primary or str(exc))
             print("FAILED  %s\n  reason: %s\n  The transaction was rolled back; "
                   "nothing from this migration was kept or recorded." % (migration["filename"], reason))
             return 1
@@ -134,7 +135,7 @@ def main():
         with psycopg.connect(url, autocommit=True) as conn:
             return show_status(conn, migrations) if args.status else apply_pending(conn, migrations)
     except psycopg.OperationalError as exc:
-        print("Could not connect to the database: %s" % str(exc).strip().splitlines()[-1])
+        print("Could not connect to the database: %s" % safe_text(str(exc).strip().splitlines()[-1]))
         return 2
 
 

@@ -1,0 +1,5 @@
+# Everything needed on your laptop: the app, the tests and the fixture replay script.
+#   python -m pip install -r requirements-dev.txt
+-r requirements.txt
+httpx==0.28.1
+pytest==8.3.4

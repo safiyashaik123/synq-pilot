@@ -9,34 +9,18 @@ Why these settings:
     to each transaction, which breaks prepared statements.
   * check=ConnectionPool.check_connection -> a connection that went stale while idle
     (Neon suspends idle computes) is detected and replaced before it is handed out.
+  * timeout -> how long a request waits for a free connection before we answer 503.
 Migrations are NOT run here; scripts/migrate.py is the only thing that changes the schema.
 """
-import logging
-import os
-
 from psycopg_pool import ConnectionPool
 
-from scripts.common import load_env_file
 
-log = logging.getLogger("synq.db")
-
-
-def get_database_url():
-    load_env_file()
-    url = os.environ.get("DATABASE_URL")
-    if not url:
-        raise RuntimeError("DATABASE_URL is not set. Copy .env.example to .env and fill it in.")
-    return url
-
-
-def open_pool(database_url, max_size=None):
-    if max_size is None:
-        max_size = int(os.environ.get("POOL_MAX_SIZE", "10"))
+def open_pool(settings):
     pool = ConnectionPool(
-        conninfo=database_url,
+        conninfo=settings.database_url,
         min_size=1,
-        max_size=max_size,
-        timeout=10,  # seconds a request waits for a free connection before we answer 503
+        max_size=settings.pool_max_size,
+        timeout=settings.pool_timeout,
         kwargs={"autocommit": True, "prepare_threshold": None},
         check=ConnectionPool.check_connection,
         open=False,
