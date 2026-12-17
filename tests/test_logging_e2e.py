@@ -40,8 +40,7 @@ def broken_database_server(tmp_path):
             time.sleep(0.1)
     else:
         proc.kill()
-        output, _ = proc.communicate(timeout=5)
-        pytest.fail("the test server did not start.\nServer output:\n" + output)
+        pytest.fail("the test server did not start")
     yield base, proc
     if proc.poll() is None:
         proc.terminate()

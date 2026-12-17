@@ -86,10 +86,11 @@ between 1 and 50.`, never a stack trace and never the value that was wrong.
 ## Scripts and their safety rules
 
 ```powershell
-python scripts\migrate.py [--status]
-python scripts\seed_credentials.py [--output FILE] [--rotate] [--show-tokens]
+python scripts\migrate.py [--status] [--confirm-remote]
+python scripts\seed_credentials.py [--output FILE] [--rotate] [--show-tokens] [--confirm-remote]
 python scripts\verify_stage1.py [--credentials FILE] [--read-only]
 python scripts\replay_fixture.py --base-url http://127.0.0.1:8000 [--credentials FILE]
+python scripts\smoke_check.py --base-url https://<service>.onrender.com --credentials FILE   # or --public-only
 ```
 
 - `migrate.py`: each migration runs in its own transaction together with the record that it was applied; a
@@ -100,6 +101,20 @@ python scripts\replay_fixture.py --base-url http://127.0.0.1:8000 [--credentials
   name works outside the project folder. An existing file is never replaced unless you pass `--rotate`.
 - `verify_stage1.py`: against a **remote** database it automatically runs read-only and never compares with
   your local credentials file.
+- **`--confirm-remote`** (`migrate.py` and `seed_credentials.py`): changing a **remote** database is refused unless you
+  pass this flag. Either way the script first prints the target: kind of host (pooled or direct), database, user and
+  a short *target id* (a hash of host, port and database, so the same database always shows the same id and the host
+  name is never printed). Without the flag nothing is changed and it never connects. At a keyboard you must also type
+  the database name. A local database needs no flag, and neither does `migrate.py --status` (it changes nothing). The
+  flag does not bypass the pooled-host and SSL refusals. If the target is not the one you meant, check for an old
+  `DATABASE_URL_DIRECT` in your shell (real environment variables win over the `.env` file) and which `SYNQ_ENV_FILE`
+  is set.
+- `smoke_check.py`: checks a **deployed** service from outside and only reads. It prints PASS/FAIL and HTTP statuses,
+  never tokens or response bodies: `/health` 200 (it waits for a sleeping free instance), `/ready` 200 (retried while
+  the database wakes), no or unknown token on `/answers` and `/events` gives 401, a reader token on `/events` and the
+  feed token on `/answers` give 403 (the `/events` checks send an empty `{}` body, so nothing can be stored), and the
+  operations and finance readers each get a 200 `/answers` with a valid status. `--public-only` skips the checks that
+  need tokens. It needs `httpx`, so run it on your computer (`requirements-dev.txt`), not inside the container.
 - Every database message these scripts print is scrubbed, and a remote host is shown only as
   `remote host (pooled)` or `remote host (direct)`.
 
@@ -195,9 +210,9 @@ token, 403 wrong role, 409 conflicts, 413 body over 1 MB, 422 validation, 503 da
 ## Tests
 
 ```powershell
-python -m pytest -m "not integration"     # 248 tests, no database needed
-python -m pytest -m integration           # 103 tests on a real PostgreSQL (needs TEST_DATABASE_URL)
-python -m pytest                          # everything: 351 tests
+python -m pytest -m "not integration"     # 284 tests, no database needed
+python -m pytest -m integration           # 106 tests on a real PostgreSQL (needs TEST_DATABASE_URL)
+python -m pytest                          # everything: 390 tests
 python -m pytest tests\test_concurrency.py -s    # prints the real status counts of the race tests
 ```
 
@@ -245,16 +260,19 @@ confirmed; check the option when creating the service.
    Run `Remove-Item Env:SYNQ_ENV_FILE` to go back to local work.
 3. **Migration rehearsal on a disposable branch.** Create a Neon branch (for example `rehearsal`) and put *its* direct
    string in `.env.neon`. Then:
-   `python scripts\migrate.py --status`, `python scripts\migrate.py`, `python scripts\migrate.py` (second run says
+   `python scripts\migrate.py --status`, `python scripts\migrate.py --confirm-remote`, the same again (second run says
    nothing to do), `python scripts\verify_stage1.py` (read-only automatically). Delete the branch afterwards.
-4. **Real database.** Put the main branch's direct string in `.env.neon`, run `python scripts\migrate.py`, then
-   `python scripts\seed_credentials.py --output .demo-credentials.neon.json`.
+   Before each run read the printed `Target:` line (it must say `remote host (direct)`). Start from a clean shell:
+   `Remove-Item Env:DATABASE_URL, Env:DATABASE_URL_DIRECT, Env:TEST_DATABASE_URL -ErrorAction SilentlyContinue`.
+4. **Real database.** Put the main branch's direct string in `.env.neon`, run `python scripts\migrate.py --confirm-remote`, then
+   `python scripts\seed_credentials.py --output .demo-credentials.neon.json --confirm-remote`.
 5. **Render web service.** Connect the private Git repository, choose the Docker language, instance type Free, health
    check path `/health`. Add one environment variable, `DATABASE_URL`, with the **pooled** string. No other secret is
    needed: the service stores only token hashes.
 6. **Check it.** `Invoke-RestMethod https://<service>.onrender.com/health`, then `/ready` (this proves it can read Neon),
    then
-   `python scripts\replay_fixture.py --base-url https://<service>.onrender.com --credentials .demo-credentials.neon.json`.
+   `python scripts\replay_fixture.py --base-url https://<service>.onrender.com --credentials .demo-credentials.neon.json`,
+   then `python scripts\smoke_check.py --base-url https://<service>.onrender.com --credentials .demo-credentials.neon.json`.
 
 ### Stopping a bad release without losing data
 
@@ -302,5 +320,6 @@ wrong, fix it with a new numbered file.
 - `/answers` supports exactly one question, by design.
 - The Alder finance and operations answers for the same supplier can differ (finance sees a conflict,
   operations sees 30 days). That follows the visibility rules and leaks nothing, but is worth explaining to users.
-- Not yet done: the Docker image build, any Neon test, any Render deployment, the operations note, and the
-  written smoke-check evidence.
+- Not yet done: the Docker image build, any Neon test, any Render deployment, the operations note, and running
+  `smoke_check.py` against a real deployment (it is tested only against local servers and stand-ins).
+- `smoke_check.py` does not test deployed concurrency; the concurrency tests run against a local server.

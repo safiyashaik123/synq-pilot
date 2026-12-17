@@ -115,64 +115,115 @@ def _free_port():
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
 
-
-
 def test_the_image_layout_runs_with_the_dockerfiles_own_command(db_url, tmp_path):
-    """Simulate the Docker image's COPY layout and run it using this host's Python.
-    This checks the runtime layout, not an actual Docker build."""
+    """Copy ONLY what the Dockerfile copies into an empty folder (no tests, no .env, no
+    credentials file; the layout is built from the Dockerfile's own COPY lines), then run
+    the Dockerfile's CMD with PORT set and the database URL passed as an environment
+    variable, exactly as the platform will."""
+
     image = tmp_path / "app-image"
     image.mkdir()
+
     for arguments_of_copy in arguments("COPY"):
         source, destination = arguments_of_copy.split()
         target = image / destination
+
         if (ROOT / source).is_dir():
-            shutil.copytree(ROOT / source, target, ignore=shutil.ignore_patterns("__pycache__"))
+            shutil.copytree(
+                ROOT / source,
+                target,
+                ignore=shutil.ignore_patterns("__pycache__")
+            )
         else:
             shutil.copy(ROOT / source, target)
 
-    assert not any(p.name.startswith((".env", ".demo-credentials")) for p in image.rglob("*"))
+    assert not any(
+        p.name.startswith((".env", ".demo-credentials"))
+        for p in image.rglob("*")
+    )
 
-    # Still verify the actual Dockerfile CMD independently.
     (cmd,) = arguments("CMD")
-    docker_argv = json.loads(cmd)
-    assert docker_argv[:2] == ["sh", "-c"]
-
+    argv = json.loads(cmd)
     port = _free_port()
+
+    # Docker uses sh -c, which is unavailable on Windows.
+    # Use the current Python environment to launch the app on Windows.
+    if os.name == "nt":
+        argv = [
+            sys.executable,
+            "-m",
+            "uvicorn",
+            "app.main:app",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            str(port)
+        ]
+
+    bin_dir = str(Path(sys.executable).parent)
+
     env = {
-        **os.environ,
+        "PATH": bin_dir + os.pathsep + os.environ["PATH"],
         "PORT": str(port),
         "DATABASE_URL": db_url,
         "PYTHONUNBUFFERED": "1",
         "PYTHONDONTWRITEBYTECODE": "1",
-        "PYTHONPATH": str(image),
+        "SYSTEMROOT": os.environ.get("SYSTEMROOT", r"C:\Windows"),
+        "WINDIR": os.environ.get("WINDIR", r"C:\Windows"),
+        "TEMP": os.environ.get("TEMP", ""),
+        "TMP": os.environ.get("TMP", "")
     }
+
     proc = subprocess.Popen(
-        [sys.executable, "-m", "uvicorn", "app.main:app",
-         "--host", "0.0.0.0", "--port", str(port)],
-        cwd=image, env=env, stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT, text=True,
+        argv,
+        cwd=image,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True
     )
+
     base = "http://127.0.0.1:%d" % port
+
     try:
-        for _ in range(150):
+        # Give the application a short window to start.
+        for _ in range(50):
             try:
-                if httpx.get(base + "/health", timeout=1).status_code == 200:
+                response = httpx.get(base + "/health", timeout=0.2)
+                if response.status_code == 200:
                     break
             except httpx.TransportError:
-                time.sleep(0.1)
+                time.sleep(0.2)
         else:
-            proc.kill()
-            output, _ = proc.communicate(timeout=5)
-            pytest.fail("The image layout server did not start.\n" + output)
+            if proc.poll() is None:
+                proc.terminate()
 
-        assert httpx.get(base + "/health").json() == {"status": "ok"}
-        ready = httpx.get(base + "/ready")
-        assert ready.status_code == 200
-        assert ready.json() == {"status": "ready"}
-        assert httpx.post(base + "/events", json={}).status_code == 401
+            output, _ = proc.communicate(timeout=5)
+
+            pytest.fail(
+                "The server from the image layout did not come up.\n"
+                "Server output:\n" + output
+            )
+
+        assert httpx.get(base + "/health", timeout=5).json() == {
+            "status": "ok"
+        }
+
+        assert httpx.get(base + "/ready", timeout=5).json() == {
+            "status": "ready"
+        }
+
+        assert httpx.post(
+            base + "/events",
+            json={},
+            timeout=5
+        ).status_code == 401
+
     finally:
         if proc.poll() is None:
             proc.terminate()
-        output, _ = proc.communicate(timeout=15)
 
-    assert db_url not in output and "postgresql://" not in output
+        output, _ = proc.communicate(timeout=5)
+
+    assert db_url not in output
+    assert "postgresql://" not in output

@@ -185,6 +185,48 @@ def check_test_database_safety(test_url, other_urls, allow_remote=False):
             raise ConfigError("TEST_DATABASE_URL has the same database name as %s." % name)
 
 
+# ------------------------------------------------------------------ confirming a remote target
+
+def target_fingerprint(url):
+    """A short, non-secret ID of WHICH database a URL points at (host, port, database).
+    The host name itself is never shown, but the ID lets you see that two runs target the
+    same database, and that a different URL is a different one. A pooled and a direct URL of
+    the same Neon database give the same ID."""
+    return hashlib.sha256("|".join(target_key(url)).encode("utf-8")).hexdigest()[:8]
+
+
+def describe_target(url):
+    """One safe line for a confirmation: kind of host, database, user and the target ID."""
+    info = parse_url(url, "the database URL")
+    host = first_host(info)
+    kind = "local" if is_local_host(host) else "remote host (%s)" % ("pooled" if is_pooled_host(host) else "direct")
+    return "%s, database '%s', user '%s', target id %s" % (
+        kind, info.get("dbname") or info.get("user") or "?", info.get("user") or "?", target_fingerprint(url))
+
+
+def require_remote_confirmation(url, action, confirmed, interactive=False, ask=input):
+    """Guard for anything that CHANGES a database. A local database needs no confirmation.
+    A remote one needs --confirm-remote, and (when a person is at the keyboard) typing the
+    database name as well. Returns None if the action may go ahead, otherwise a sentence to
+    print; in that case nothing has been changed."""
+    if is_local_url(url):
+        return None
+    info = parse_url(url, "the database URL")
+    dbname = info.get("dbname") or info.get("user") or ""
+    banner = "Target: %s" % describe_target(url)
+    if not confirmed:
+        return ("%s\nThis would %s a REMOTE database. Nothing was changed.\n"
+                "If this is the database you mean, run the same command again with --confirm-remote.\n"
+                "If it is not, check that no old DATABASE_URL_DIRECT is set in this shell "
+                "and which SYNQ_ENV_FILE is selected." % (banner, action))
+    print(banner)
+    if interactive:
+        answer = ask("Type the database name (%s) to continue: " % dbname)
+        if answer.strip() != dbname:
+            return "The name did not match. Nothing was changed."
+    return None
+
+
 # ------------------------------------------------------------------ redaction
 
 URL_RE = re.compile(r"postgres(?:ql)?://[^\s'\"<>]+", re.I)

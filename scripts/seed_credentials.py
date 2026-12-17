@@ -17,6 +17,8 @@ Safety rules (each one protects something you cannot easily undo):
   * The output file must be called .demo-credentials*.json (those names are git-ignored)
     or live outside the project folder, so tokens cannot be committed by accident.
   * An existing output file is never replaced unless you pass --rotate.
+  * Changing a REMOTE database needs --confirm-remote (the target is shown first; at a keyboard you
+    also type the database name).
 """
 import argparse
 import os
@@ -28,7 +30,7 @@ from pathlib import Path
 import psycopg
 
 from common import (CREDENTIALS_FILE, ROOT, ROSTER, describe_url, get_direct_database_url, hash_token,
-                    is_local_url, safe_text)
+                    is_local_url, require_remote_confirmation, safe_text)
 
 SEED_LOCK_KEY = 7270002
 
@@ -49,6 +51,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--rotate", action="store_true", help="revoke existing credentials and issue new ones")
     parser.add_argument("--output", type=Path, help="file that receives the tokens (required for a remote database)")
+    parser.add_argument("--confirm-remote", action="store_true",
+                        help="allow changes to a REMOTE database (shows the target first)")
     parser.add_argument("--show-tokens", action="store_true", help="also print the tokens on screen, once")
     args = parser.parse_args()
 
@@ -64,6 +68,12 @@ def main():
     else:
         output = args.output
     problem = check_output_path(output)
+    if problem:
+        print(problem)
+        return 2
+
+    problem = require_remote_confirmation(url, "create credentials in", args.confirm_remote,
+                                          interactive=sys.stdin.isatty())
     if problem:
         print(problem)
         return 2

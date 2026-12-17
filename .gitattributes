@@ -1,0 +1,19 @@
+# Line endings: text files are stored with LF and checked out with LF on every system.
+# Without this, Git for Windows (core.autocrlf=true) can check files out with CRLF, and a
+# Dockerfile line ending in "\r" breaks the build (for example `useradd ... app\r`).
+# After adding this file to an existing repository run:  git add --renormalize .
+
+* text=auto eol=lf
+
+*.py     text eol=lf
+*.sql    text eol=lf
+*.md     text eol=lf
+*.txt    text eol=lf
+*.ini    text eol=lf
+*.json   text eol=lf
+*.jsonl  text eol=lf
+*.example text eol=lf
+Dockerfile    text eol=lf
+.dockerignore text eol=lf
+.gitignore    text eol=lf
+.gitattributes text eol=lf

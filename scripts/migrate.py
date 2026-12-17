@@ -2,6 +2,7 @@
 
     python scripts\\migrate.py            apply every pending migration
     python scripts\\migrate.py --status   show what is applied / pending (changes nothing)
+    python scripts\\migrate.py --confirm-remote   needed to change a REMOTE database (for example Neon)
 
 Rules this runner enforces:
   * Each migration runs in ITS OWN transaction, and the row in schema_migrations is
@@ -9,6 +10,8 @@ Rules this runner enforces:
     all of its SQL succeeded; if anything fails, both are rolled back.
   * A transaction-scoped advisory lock stops two runners from migrating at once.
   * A migration file that was edited after being applied is refused (checksum).
+  * Changing a REMOTE database needs --confirm-remote (the target is shown first; at a keyboard you
+    also type the database name). --status never needs it, because it changes nothing.
   * It uses DATABASE_URL_DIRECT and REFUSES a pooled connection (host name containing
     '-pooler'), because Neon says migrations belong on the direct connection.
 """
@@ -19,7 +22,8 @@ import sys
 
 import psycopg
 
-from common import MIGRATIONS_DIR, describe_url, get_direct_database_url, safe_text
+from common import (MIGRATIONS_DIR, describe_url, get_direct_database_url, require_remote_confirmation,
+                    safe_text)
 
 MIGRATION_LOCK_KEY = 7270001  # any constant; only the migration runner uses it
 NAME_RE = re.compile(r"^(\d{4})_[a-z0-9_]+\.sql$")
@@ -124,11 +128,19 @@ def show_status(conn, migrations):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--status", action="store_true", help="show applied/pending migrations and change nothing")
+    parser.add_argument("--confirm-remote", action="store_true",
+                        help="allow changes to a REMOTE database (shows the target first)")
     args = parser.parse_args()
 
     url = get_direct_database_url()
     migrations = load_migrations()
     print("Database: %s" % describe_url(url))
+    if not args.status:
+        problem = require_remote_confirmation(url, "apply migrations to", args.confirm_remote,
+                                              interactive=sys.stdin.isatty())
+        if problem:
+            print(problem)
+            return 2
     try:
         # autocommit=True means psycopg does not open hidden transactions;
         # we start and end every transaction ourselves with conn.transaction().

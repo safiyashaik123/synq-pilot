@@ -24,13 +24,32 @@ REMOTE_POOLED = REMOTE_DIRECT.replace("ep-test-12345", "ep-test-12345-pooler")
 REMOTE_NO_SSL = "postgresql://neondb_owner:%s@ep-test-12345.c-2.us-east-2.aws.neon.tech/neondb" % FAKE_PW
 
 
+
 def run(script, *args, url=None, cwd=ROOT, root=ROOT):
-    env = {k: v for k, v in os.environ.items() if k not in ("DATABASE_URL_DIRECT", "DATABASE_URL", "TEST_DATABASE_URL")}
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in (
+            "DATABASE_URL_DIRECT",
+            "DATABASE_URL",
+            "TEST_DATABASE_URL"
+        )
+    }
     env["SYNQ_ENV_FILE"] = str(ROOT / "no-such.env")
+
     if url:
         env["DATABASE_URL_DIRECT"] = url
-    result = subprocess.run([sys.executable, str(root / "scripts" / script), *args], cwd=cwd, env=env,
-                            capture_output=True, text=True, timeout=120)
+
+    result = subprocess.run(
+        [sys.executable, str(root / "scripts" / script), *args],
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        input=""
+    )
+
     return result.returncode, result.stdout + result.stderr
 
 
@@ -62,7 +81,7 @@ def test_migrate_needs_a_direct_url():
 def test_migrate_shows_a_remote_target_only_in_masked_form(fresh_database):
     """Connect to nothing real: a remote direct URL passes the checks, the script prints the
     masked target, then fails to connect. Neither line may reveal the host or password."""
-    code, output = run("migrate.py", url=REMOTE_DIRECT.replace("neon.tech", "invalid"))
+    code, output = run("migrate.py", "--confirm-remote", url=REMOTE_DIRECT.replace("neon.tech", "invalid"))
     assert "Database: remote host (direct):5432/neondb as neondb_owner" in output
     assert code == 2 and "Could not connect" in output
     assert FAKE_PW not in output and "ep-test-12345" not in output
