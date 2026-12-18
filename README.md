@@ -5,20 +5,22 @@ A small Python service for a manufacturer's procurement team. It ingests a messy
 documents) and answers **"What are the payment terms?"** with the exact source line, or says
 plainly that it cannot answer.
 
-## Status: what is done and what is not
+## Status: implementation and deployment
 
 | | State |
 |---|---|
-| API, database, migrations, fixture replay, tests | Done. Tested locally on PostgreSQL 16 (Python 3.11, 3.12 and 3.13) |
-| Container files (`Dockerfile`, `.dockerignore`) | Written and checked by tests. **The image has not been built yet**: no Docker daemon was available |
-| Tested against Neon | **Not yet** |
-| Deployed to Render | **Not yet** |
+| API, database, migrations, fixture replay and tests | Completed |
+| Automated tests | 521 passed, 5 skipped, 3 warnings |
+| Container files (`Dockerfile`, `.dockerignore`) | Successfully built by Render from the project Dockerfile |
+| Tested against Neon | Completed; migrations applied and database readiness verified |
+| Deployed to Render | Live: https://synq-pilot-bms2.onrender.com |
+| Live API checks | `/health`, `/ready`, `/answers` and `/events` manually verified |
 
-The deployment sections below are instructions for steps that have not been performed.
+The application is deployed on Render and connected to Neon PostgreSQL. The production root path (`/`) and interactive API documentation are disabled. Use `/health` and `/ready` to check service availability.
 
 ## Architecture
 
-```
+```text
 events.jsonl --> scripts/replay_fixture.py --HTTP--> app/main.py (FastAPI, sync endpoints)
                                                        |-- config.py          validated settings, one-line errors
                                                        |-- logging_config.py  scrubs secrets from every log line
@@ -119,8 +121,7 @@ python scripts\smoke_check.py --base-url https://<service>.onrender.com --creden
   name is never printed). Without the flag nothing is changed and it never connects. At a keyboard you must also type
   the database name. A local database needs no flag, and neither does `migrate.py --status` (it changes nothing). The
   flag does not bypass the pooled-host and SSL refusals. If the target is not the one you meant, check for an old
-  `DATABASE_URL_DIRECT` in your shell (real environment variables win over the `.env` file) and which `SYNQ_ENV_FILE`
-  is set.
+  `DATABASE_URL_DIRECT` in your shell (real environment variables win over the `.env` file) and which `SYNQ_ENV_FILE` is set.
 - `check_config.py`: **never connects to anything.** It reads the selected `.env` file and your shell and prints only
   masked facts: for `DATABASE_URL`, `DATABASE_URL_DIRECT` and `TEST_DATABASE_URL` whether each is local, pooled or
   direct, the database and user names, a short *target id*, whether SSL is acceptable, and **where each value comes
@@ -130,9 +131,9 @@ python scripts\smoke_check.py --base-url https://<service>.onrender.com --creden
   Run it before every `migrate.py` or `seed_credentials.py`.
 - `smoke_check.py`: checks a **deployed** service from outside and only reads. It prints PASS/FAIL and HTTP statuses,
   never tokens or response bodies: `/health` 200 (it waits for a sleeping free instance), `/ready` 200 (retried while
-  the database wakes), no or unknown token on `/answers` and `/events` gives 401, a reader token on `/events` and the
-  feed token on `/answers` give 403 (the `/events` checks send an empty `{}` body, so nothing can be stored), and the
-  operations and finance readers each get a 200 `/answers` with a valid status. `--public-only` skips the checks that
+  the database wakes), no or unknown token on `/answers` and `/events` gives 401, a reader token on `/events` and
+  the feed token on `/answers` give 403 (the `/events` checks send an empty `{}` body, so nothing can be stored), and
+  the operations and finance readers each get a 200 `/answers` with a valid status. `--public-only` skips the checks that
   need tokens. It needs `httpx`, so run it on your computer (`requirements-dev.txt`), not inside the container.
 - Every database message these scripts print is scrubbed, and a remote host is shown only as
   `remote host (pooled)` or `remote host (direct)`.
@@ -149,7 +150,7 @@ python scripts\replay_fixture.py --base-url http://127.0.0.1:8000
 
 Expected on a fresh database (the 409 on the last line is intentional):
 
-```
+```text
 line  1  alder_feed  evt-001  -> 201 applied
 line  2  birch_feed  evt-001  -> 201 applied
 line  3  alder_feed  evt-002  -> 201 applied
@@ -231,7 +232,7 @@ token, 403 wrong role, 409 conflicts, 413 body over 1 MB, 422 validation, 503 da
 ```powershell
 python -m pytest -m "not integration"     # 401 tests, no database needed
 python -m pytest -m integration           # 125 tests on a real PostgreSQL (needs TEST_DATABASE_URL)
-python -m pytest                          # everything: 526 tests
+python -m pytest                          # 526 collected: 521 passed, 5 skipped
 python -m pytest tests\test_concurrency.py -s    # prints the real status counts of the race tests
 ```
 
@@ -249,11 +250,12 @@ The `Dockerfile` builds a production image: Python 3.11, non-root user, runtime 
 and `migrations/` copied in (never `.env`, credentials, tests or `.git`), one worker, port from `$PORT`, a `/health`
 healthcheck, and `--timeout-graceful-shutdown 20`: on SIGTERM (the platform's stop signal) uvicorn, which is the main
 process because of `exec`, stops taking new requests, lets running ones finish for at most 20 seconds, closes the pool and
-exits. A request cut off by a later SIGKILL loses nothing: every database change is one transaction. It contains no secret; `DATABASE_URL` is supplied when the container runs. Migrations are **not** run on
-start-up.
+exits. A request cut off by a later SIGKILL loses nothing: every database change is one transaction. It contains no secret;
+`DATABASE_URL` is supplied when the container runs. Migrations are **not** run on start-up.
 
-**This image has not been built yet.** The tests check the Dockerfile statically and run the exact folder layout
-and start command it describes, but only a real `docker build` proves the build works. With Docker Desktop installed:
+The Docker image was successfully built by Render from this Dockerfile during production deployment. A local Docker build was not performed because Docker Desktop was not installed.
+
+For a local build, install Docker Desktop and run:
 
 ```powershell
 docker build -t synq-pilot .
@@ -267,39 +269,44 @@ docker run --rm -e DATABASE_URL_DIRECT="postgresql://postgres:<PASSWORD>@host.do
 
 Type the password yourself; do not save these commands with the password in them.
 
-## Deploying to Neon and Render (planned, not yet performed)
+## Deploying to Neon and Render
 
-The steps below have **not** been run. Render's free tier is chosen because it needs no card and builds from a
-Dockerfile in its cloud, so Docker Desktop is not required. It sleeps after about 15 idle minutes and takes about a
-minute to wake: open `/health` before any demo. Whether a free instance may use the **Docker** language is not
-confirmed; check the option when creating the service.
+The application is deployed on Render and connected to Neon PostgreSQL.
 
-1. **Neon project.** Create a free project. In the dashboard's *Connect* dialog copy the **pooled** and the **direct**
-   connection strings (the pooled one has `-pooler` in its host). Never paste them into chat, a README or a screenshot.
-2. **Keep Neon strings out of `.env`.** Create a git-ignored `.env.neon` with `DATABASE_URL_DIRECT=` (direct string)
-   and `DATABASE_URL=` (pooled string), each the bare URL. Then in PowerShell, from a clean shell:
-   `Remove-Item Env:DATABASE_URL, Env:DATABASE_URL_DIRECT, Env:TEST_DATABASE_URL -ErrorAction SilentlyContinue`,
-   `$env:SYNQ_ENV_FILE = ".env.neon"`, and **`python scripts\check_config.py --expect remote`**: it must say "no problems
-   found", show `remote host (pooled)` and `remote host (direct)` with the **same target id**, and show both values as
-   coming from the file. Run `Remove-Item Env:SYNQ_ENV_FILE` to go back to local work (and before running `pytest`).
-3. **Migration rehearsal on a disposable branch.** Create the branch **before** the production branch is migrated, so it
-   starts empty (a Neon branch copies its parent's data and roles, but gets its own host, so its target id differs from
-   production's). Put the branch's direct string in `.env.neon` (and its pooled one, or remove `DATABASE_URL` for the
-   rehearsal), run `check_config.py` again, then:
-   `python scripts\migrate.py --status`, `python scripts\migrate.py --confirm-remote`, the same again (second run says
-   nothing to do), `python scripts\verify_stage1.py` (read-only automatically). Delete the branch afterwards.
-   Before each run read the printed `Target:` line (it must say `remote host (direct)`). Start from a clean shell:
-   `Remove-Item Env:DATABASE_URL, Env:DATABASE_URL_DIRECT, Env:TEST_DATABASE_URL -ErrorAction SilentlyContinue`.
-4. **Real database.** Put the production branch's strings in `.env.neon`, run `python scripts\check_config.py --expect remote`,
-   check the target id is **not** the rehearsal branch's, then run `python scripts\migrate.py --confirm-remote`, then
-   `python scripts\seed_credentials.py --output .demo-credentials.neon.json --confirm-remote`.
-5. **Render web service.** Connect the private Git repository, choose the Docker language, instance type Free, health
-   check path `/health`. Add one environment variable, `DATABASE_URL`, with the **pooled** string. No other secret is
-   needed: the service stores only token hashes.
-6. **Check it.** `Invoke-RestMethod https://<service>.onrender.com/health`, then `/ready` (this proves it can read Neon),
-   then
-   `python scripts\replay_fixture.py --base-url https://<service>.onrender.com --credentials .demo-credentials.neon.json`,
-   then `python scripts\smoke_check.py --base-url https://<service>.onrender.com --credentials .demo-credentials.neon.json`.
+- **Live service:** https://synq-pilot-bms2.onrender.com
+- **Hosting:** Render Web Service, Docker deployment, Free instance.
+- **Database:** Neon PostgreSQL.
+- **Region:** Singapore.
+- **Application connection:** `DATABASE_URL` uses the pooled Neon connection string.
+- **Direct connection:** `DATABASE_URL_DIRECT` is configured for migration and administrative scripts.
+- **Build:** Render successfully built the Docker image from the repository's Dockerfile.
+- **Migrations:** Applied to the production Neon database before deployment.
+
+### Production verification
+
+The following checks were performed against the deployed service:
+
+| Check | Result |
+|---|---|
+| `GET /health` | Successful; returned `{"status":"ok"}` |
+| `GET /ready` | Successful; returned `{"status":"ready"}` |
+| `POST /answers` | Authenticated request returned a valid `insufficient_evidence` response when matching evidence was unavailable |
+| `POST /events` | Authenticated feed request returned `applied` and stored a test event |
+
+The root path (`/`) and interactive API documentation (`/docs`, `/openapi.json`) are disabled in production.
+
+### Reproducing the deployment
+
+1. Create a Neon PostgreSQL project and obtain its pooled and direct connection strings.
+2. Store the strings in a git-ignored `.env.neon` file as `DATABASE_URL` (pooled) and `DATABASE_URL_DIRECT` (direct).
+3. Run `python scripts\check_config.py --expect remote` and confirm that both URLs point to the same database.
+4. Apply migrations using `python scripts\migrate.py --confirm-remote`.
+5. Seed credentials using `python scripts\seed_credentials.py --output .demo-credentials.neon.json --confirm-remote`.
+6. Create a Render Web Service connected to the GitHub repository. Select Docker and the Free instance type.
+7. Configure `DATABASE_URL` and `DATABASE_URL_DIRECT` in Render using the corresponding Neon connection strings.
+8. Deploy the `main` branch and verify `/health` and `/ready`.
+
+Never put database connection strings, passwords or credential tokens in the repository, README, screenshots or walkthrough video.
 
 ### Stopping a bad release without losing data
 
@@ -347,13 +354,10 @@ wrong, fix it with a new numbered file.
 - `/answers` supports exactly one question, by design.
 - The Alder finance and operations answers for the same supplier can differ (finance sees a conflict,
   operations sees 30 days). That follows the visibility rules and leaks nothing, but is worth explaining to users.
-- Neon facts that are **not** verified here and need checking in Neon's and Render's current documentation: free-tier limits,
-  how long an idle compute stays awake, connection limits of the pooled endpoint, which Postgres versions are offered
-  (the tests ran on PostgreSQL 16), whether Render's free tier offers the Singapore region and the Docker language, and how
-  long Render waits between SIGTERM and SIGKILL (the 20-second graceful limit assumes at least that long).
+- Neon and Render free-tier limits, idle-compute timing, connection limits, and future platform availability may change.
 - `sslmode=require` encrypts but does not verify the server certificate. `sslmode=verify-full&sslrootcert=system` is
-  accepted by the app and scripts (the bundled libpq supports it); try it on the rehearsal branch before relying on it.
+  accepted by the app and scripts (the bundled libpq supports it); try it on a rehearsal branch before relying on it.
 - A migration file that does not end in `.sql` (for example `0004_x.SQL` on Linux) is ignored by the runner, not refused.
-- Not yet done: the Docker image build, any Neon test, any Render deployment, the operations note, and running
-  `smoke_check.py` against a real deployment (it is tested only against local servers and stand-ins).
-- `smoke_check.py` does not test deployed concurrency; the concurrency tests run against a local server.
+- `smoke_check.py` was not run against the deployed service. The live `/health`, `/ready`, `/answers` and `/events` endpoints were tested manually.
+- Deployed concurrency was not tested; the concurrency tests run against a local server.
+- An operations note was not created as a separate deployment artifact.
