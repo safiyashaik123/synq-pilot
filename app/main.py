@@ -27,14 +27,14 @@ READY_TIMEOUT = 2.0  # seconds /ready waits for a database connection
 NO_STORE = {"Cache-Control": "no-store"}
 
 
-def create_app(database_url=None, pool_max_size=None, pool_timeout=None):
+def create_app(database_url=None, pool_max_size=None, pool_timeout=None, allow_direct_neon=False):
     """Build the application. The settings are validated HERE (before any server starts),
     so a wrong DATABASE_URL or POOL_MAX_SIZE is reported at once and clearly.
     Tests pass database_url explicitly; production reads the environment."""
     if database_url is None:
         settings = load_settings()
     else:
-        settings = build_settings(database_url, pool_max_size, pool_timeout)
+        settings = build_settings(database_url, pool_max_size, pool_timeout, allow_direct_neon)
 
     @asynccontextmanager
     async def lifespan(app):
@@ -43,8 +43,8 @@ def create_app(database_url=None, pool_max_size=None, pool_timeout=None):
         log.info("starting; database: %s; pool size: %d",
                  describe_url(settings.database_url), settings.pool_max_size)
         if is_neon_host(host) and not is_pooled_host(host):
-            log.warning("DATABASE_URL is a direct Neon connection. The web app should use the "
-                        "pooled connection string (the host name contains '-pooler').")
+            log.warning("DATABASE_URL is a direct Neon connection (allowed by ALLOW_DIRECT_NEON=1). The web "
+                        "app should normally use the pooled connection string (host name with '-pooler').")
         app.state.pool = open_pool(settings)
         try:
             yield

@@ -52,12 +52,13 @@ def env_file_path():
     return Path(override) if override else ENV_FILE
 
 
-def load_env_file(path=None):
-    """Minimal .env reader: KEY=VALUE lines, '#' comments. Real environment
-    variables win over the file."""
+def read_env_file(path=None):
+    """The KEY=VALUE pairs of a .env file as a dict ('#' comments and blank lines skipped,
+    one pair of surrounding quotes removed). A missing file gives an empty dict."""
     path = path or env_file_path()
+    values = {}
     if not path.exists():
-        return
+        return values
     for raw in _read_text(path).splitlines():
         line = raw.strip()
         if not line or line.startswith("#") or "=" not in line:
@@ -66,6 +67,13 @@ def load_env_file(path=None):
         key, value = key.strip(), value.strip()
         if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
             value = value[1:-1]
+        values[key] = value
+    return values
+
+
+def load_env_file(path=None):
+    """Minimal .env reader. Real environment variables win over the file."""
+    for key, value in read_env_file(path).items():
         os.environ.setdefault(key, value)
 
 
@@ -75,12 +83,37 @@ LOCAL_HOSTS = {"", "localhost", "127.0.0.1", "::1"}
 SSL_MODES_THAT_ENCRYPT = {"require", "verify-ca", "verify-full"}
 
 
+DEFAULT_CONNECT_TIMEOUT = 10  # seconds to wait for a database connection to be made
+
+
+def clean_url(value):
+    """A pasted connection string without the usual accidents: surrounding spaces or a
+    newline (a hosting dashboard keeps them) and one pair of surrounding quotes."""
+    text = (value or "").strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'":
+        text = text[1:-1].strip()
+    return text
+
+
 def parse_url(url, name):
     """Parse a connection string, or raise a ConfigError that does NOT echo the string."""
     try:
-        return conninfo_to_dict(url)
+        return conninfo_to_dict(clean_url(url))
     except Exception:
-        raise ConfigError("%s is not a valid PostgreSQL connection string." % name)
+        raise ConfigError("%s is not a valid PostgreSQL connection string. Paste only the URL itself, "
+                          "starting with postgresql:// (no 'psql', no quotes, no spaces)." % name)
+
+
+def connect_timeout_kwargs(url):
+    """Keyword arguments that give a connection attempt a time limit, unless the person
+    already chose one (in the URL, or with the PGCONNECT_TIMEOUT environment variable)."""
+    if os.environ.get("PGCONNECT_TIMEOUT"):
+        return {}
+    try:
+        info = conninfo_to_dict(clean_url(url))
+    except Exception:
+        return {}
+    return {} if "connect_timeout" in info else {"connect_timeout": DEFAULT_CONNECT_TIMEOUT}
 
 
 def first_host(info):
@@ -97,8 +130,8 @@ def is_local_url(url):
 
 
 def is_pooled_host(host):
-    """Neon's pooled endpoint has '-pooler' in the first part of the host name."""
-    return "-pooler" in host.split(".")[0].lower()
+    """Neon's pooled endpoint name ends in '-pooler' (ep-name-123456-pooler.region.aws.neon.tech)."""
+    return host.split(".")[0].lower().endswith("-pooler")
 
 
 def is_neon_host(host):
@@ -136,7 +169,7 @@ def describe_url(url):
 def get_direct_database_url():
     """The DIRECT (non-pooled) connection used by migrations, seeding and verification."""
     load_env_file()
-    url = os.environ.get("DATABASE_URL_DIRECT", "").strip()
+    url = clean_url(os.environ.get("DATABASE_URL_DIRECT", ""))
     if not url:
         raise SystemExit(
             "DATABASE_URL_DIRECT is not set.\n"
@@ -162,6 +195,38 @@ def target_key(url, name="the database URL"):
         label, _, rest = host.partition(".")
         host = re.sub(r"-pooler$", "", label) + "." + rest
     return host, str(info.get("port") or "5432"), info.get("dbname") or info.get("user") or ""
+
+
+def check_app_and_direct(direct_url, modifying, environ=None):
+    """Compare DATABASE_URL (what the app uses) with DATABASE_URL_DIRECT (what a script is about
+    to use). Returns (stop, text): text (possibly empty) is to be printed; stop=True means the
+    script must end without changing anything.
+
+    Only a mismatch is a problem, and only when at least one of the two is REMOTE: that is the
+    "migrated one database, the app uses another" mistake (or a stale variable in your shell).
+    Nothing is checked when DATABASE_URL is not set, and two local databases may differ.
+    A script that changes nothing (modifying=False) gets a warning instead of a stop."""
+    environ = os.environ if environ is None else environ
+    app_url = clean_url(environ.get("DATABASE_URL", ""))
+    if not app_url:
+        return False, ""
+    try:
+        app_local = is_local_url(app_url)
+        direct_local = is_local_url(direct_url)
+        same = target_key(app_url, "DATABASE_URL") == target_key(direct_url, "DATABASE_URL_DIRECT")
+    except ConfigError:
+        return False, ("Warning: DATABASE_URL is set but is not a valid connection string, "
+                       "so it was not compared with DATABASE_URL_DIRECT.")
+    if same or (app_local and direct_local):
+        return False, ""
+    text = ("DATABASE_URL and DATABASE_URL_DIRECT point at DIFFERENT databases:\n"
+            "  DATABASE_URL        -> %s\n  DATABASE_URL_DIRECT -> %s\n"
+            "The app and the migrations must use the same database. Check for an old DATABASE_URL in this "
+            "shell (a real environment variable beats the .env file) and which SYNQ_ENV_FILE is selected."
+            % (describe_target(app_url), describe_target(direct_url)))
+    if modifying:
+        return True, text + "\nNothing was changed."
+    return False, "Warning: " + text
 
 
 def check_test_database_safety(test_url, other_urls, allow_remote=False):
@@ -233,6 +298,7 @@ URL_RE = re.compile(r"postgres(?:ql)?://[^\s'\"<>]+", re.I)
 PASSWORD_PAIR_RE = re.compile(r"(?i)\b(password|sslpassword)\s*=\s*('[^']*'|\"[^\"]*\"|\S+)")
 SERVER_RE = re.compile(r'connection to server at "[^"]*"(?: \([^)]*\))?')
 NEON_HOST_RE = re.compile(r"\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.neon\.tech\b", re.I)
+NEON_ENDPOINT_RE = re.compile(r"\bep-[a-z0-9]+(?:-[a-z0-9]+)+\b", re.I)  # ep-cool-sun-a1b2c3d4[-pooler]
 BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+")
 TOKEN_RE = re.compile(r"\bsynq_[A-Za-z0-9_-]{16,}")
 URL_ENV_VARS = ("DATABASE_URL", "DATABASE_URL_DIRECT", "TEST_DATABASE_URL")
@@ -243,7 +309,7 @@ def configured_secrets():
     """Passwords, raw URLs and remote host names found in the configured database URLs."""
     found = set()
     for name in URL_ENV_VARS:
-        url = os.environ.get(name, "").strip()
+        url = clean_url(os.environ.get(name, ""))
         if not url:
             continue
         found.add(url)
@@ -266,6 +332,7 @@ def redact_text(text, secrets=()):
     text = PASSWORD_PAIR_RE.sub(r"\1=[redacted]", text)
     text = SERVER_RE.sub('connection to server at "[redacted]"', text)
     text = NEON_HOST_RE.sub("[redacted-host]", text)
+    text = NEON_ENDPOINT_RE.sub("[redacted-endpoint]", text)
     text = BEARER_RE.sub("Bearer [redacted]", text)
     text = TOKEN_RE.sub("[redacted-token]", text)
     for secret in sorted(set(secrets), key=len, reverse=True):

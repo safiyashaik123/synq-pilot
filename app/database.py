@@ -10,9 +10,13 @@ Why these settings:
   * check=ConnectionPool.check_connection -> a connection that went stale while idle
     (Neon suspends idle computes) is detected and replaced before it is handed out.
   * timeout -> how long a request waits for a free connection before we answer 503.
+  * connect_timeout (10 s unless the URL or PGCONNECT_TIMEOUT sets one) -> a connection attempt
+    that hangs (network trouble, a database that is waking up) gives up instead of waiting forever.
 Migrations are NOT run here; scripts/migrate.py is the only thing that changes the schema.
 """
 from psycopg_pool import ConnectionPool
+
+from scripts.common import connect_timeout_kwargs
 
 
 def open_pool(settings):
@@ -21,7 +25,7 @@ def open_pool(settings):
         min_size=1,
         max_size=settings.pool_max_size,
         timeout=settings.pool_timeout,
-        kwargs={"autocommit": True, "prepare_threshold": None},
+        kwargs={"autocommit": True, "prepare_threshold": None, **connect_timeout_kwargs(settings.database_url)},
         check=ConnectionPool.check_connection,
         open=False,
         name="synq-app",

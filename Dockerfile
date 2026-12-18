@@ -37,5 +37,8 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
     CMD ["python", "-c", "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:%s/health' % os.environ.get('PORT', '8000'), timeout=3)"]
 
 # One worker: the app is I/O-bound and uses its own database connection pool.
-# `exec` makes uvicorn the main process so it receives the platform's stop signal.
-CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}"]
+# `exec` makes uvicorn the main process so it receives the platform's stop signal (SIGTERM).
+# --timeout-graceful-shutdown: on SIGTERM uvicorn stops taking new requests, lets running ones finish
+# for at most 20 seconds, then closes the connection pool and exits. A request cut off by a later
+# SIGKILL loses nothing: every database change is one transaction and is rolled back.
+CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --timeout-graceful-shutdown 20"]

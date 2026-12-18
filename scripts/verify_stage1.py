@@ -18,7 +18,8 @@ import psycopg
 from psycopg import errors
 from psycopg.types.json import Jsonb
 
-from common import (CREDENTIALS_FILE, ROSTER, describe_url, get_direct_database_url, hash_token,
+from common import (CREDENTIALS_FILE, ROSTER, check_app_and_direct, connect_timeout_kwargs, describe_url,
+                    get_direct_database_url, hash_token,
                     is_local_url, safe_text)
 from migrate import load_migrations
 
@@ -236,9 +237,12 @@ def main():
     credentials_path = args.credentials or (None if remote else CREDENTIALS_FILE)
     migrations = load_migrations()
     print("Database: %s" % describe_url(url))
+    _, note = check_app_and_direct(url, modifying=False)  # only a warning: this script changes nothing remote
+    if note:
+        print(note)
     print("Mode:     %s" % ("read-only (nothing is written)" if read_only else "full (experiments are rolled back)"))
     try:
-        with psycopg.connect(url, autocommit=True) as conn:
+        with psycopg.connect(url, autocommit=True, **connect_timeout_kwargs(url)) as conn:
             print("Server:   PostgreSQL %s" % conn.execute("SHOW server_version").fetchone()[0])
             if conn.execute("SELECT to_regclass('schema_migrations')").fetchone()[0] is None:
                 print("schema_migrations table not found. Run  python scripts\\migrate.py  first.")

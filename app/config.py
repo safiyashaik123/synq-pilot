@@ -6,7 +6,8 @@ so a mistake in an environment variable gives a single readable line instead of 
 import os
 from dataclasses import dataclass
 
-from scripts.common import (ConfigError, check_remote_ssl, load_env_file, parse_url)
+from scripts.common import (ConfigError, check_remote_ssl, clean_url, first_host, is_neon_host, is_pooled_host,
+                            load_env_file, parse_url)
 
 DEFAULT_POOL_MAX_SIZE = 10
 POOL_MAX_SIZE_LIMIT = 50       # far above what a free Neon/Render pilot can use
@@ -38,12 +39,19 @@ def _seconds(name, raw, low, high):
     return value
 
 
-def build_settings(database_url, pool_max_size=None, pool_timeout=None):
+def build_settings(database_url, pool_max_size=None, pool_timeout=None, allow_direct_neon=False):
     """Validate explicit values (used by the tests and by load_settings)."""
-    if not (database_url or "").strip():
+    database_url = clean_url(database_url)
+    if not database_url:
         raise ConfigError("DATABASE_URL is not set. Copy .env.example to .env and fill it in "
                           "(or set the DATABASE_URL environment variable).")
-    check_remote_ssl(parse_url(database_url, "DATABASE_URL"), "DATABASE_URL")
+    info = parse_url(database_url, "DATABASE_URL")
+    check_remote_ssl(info, "DATABASE_URL")
+    host = first_host(info)
+    if is_neon_host(host) and not is_pooled_host(host) and not allow_direct_neon:
+        raise ConfigError("DATABASE_URL is a direct Neon connection (its host name has no '-pooler'). The web "
+                          "app must use the POOLED connection string. Migrations use DATABASE_URL_DIRECT. "
+                          "To use a direct connection on purpose, set ALLOW_DIRECT_NEON=1.")
     size = DEFAULT_POOL_MAX_SIZE if pool_max_size is None else pool_max_size
     timeout = DEFAULT_POOL_TIMEOUT if pool_timeout is None else pool_timeout
     return Settings(
@@ -60,4 +68,5 @@ def load_settings():
         os.environ.get("DATABASE_URL", ""),
         os.environ.get("POOL_MAX_SIZE"),
         os.environ.get("POOL_TIMEOUT_SECONDS"),
+        allow_direct_neon=os.environ.get("ALLOW_DIRECT_NEON", "").strip() == "1",
     )

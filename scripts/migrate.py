@@ -10,6 +10,8 @@ Rules this runner enforces:
     all of its SQL succeeded; if anything fails, both are rolled back.
   * A transaction-scoped advisory lock stops two runners from migrating at once.
   * A migration file that was edited after being applied is refused (checksum).
+  * If DATABASE_URL (the app) is also set and points at a DIFFERENT database, it refuses to change
+    anything (with --status it only warns).
   * Changing a REMOTE database needs --confirm-remote (the target is shown first; at a keyboard you
     also type the database name). --status never needs it, because it changes nothing.
   * It uses DATABASE_URL_DIRECT and REFUSES a pooled connection (host name containing
@@ -22,8 +24,8 @@ import sys
 
 import psycopg
 
-from common import (MIGRATIONS_DIR, describe_url, get_direct_database_url, require_remote_confirmation,
-                    safe_text)
+from common import (MIGRATIONS_DIR, check_app_and_direct, connect_timeout_kwargs, describe_url,
+                    get_direct_database_url, require_remote_confirmation, safe_text)
 
 MIGRATION_LOCK_KEY = 7270001  # any constant; only the migration runner uses it
 NAME_RE = re.compile(r"^(\d{4})_[a-z0-9_]+\.sql$")
@@ -135,6 +137,11 @@ def main():
     url = get_direct_database_url()
     migrations = load_migrations()
     print("Database: %s" % describe_url(url))
+    stop, note = check_app_and_direct(url, modifying=not args.status)
+    if note:
+        print(note)
+    if stop:
+        return 2
     if not args.status:
         problem = require_remote_confirmation(url, "apply migrations to", args.confirm_remote,
                                               interactive=sys.stdin.isatty())
@@ -144,7 +151,7 @@ def main():
     try:
         # autocommit=True means psycopg does not open hidden transactions;
         # we start and end every transaction ourselves with conn.transaction().
-        with psycopg.connect(url, autocommit=True) as conn:
+        with psycopg.connect(url, autocommit=True, **connect_timeout_kwargs(url)) as conn:
             return show_status(conn, migrations) if args.status else apply_pending(conn, migrations)
     except psycopg.OperationalError as exc:
         print("Could not connect to the database: %s" % safe_text(str(exc).strip().splitlines()[-1]))

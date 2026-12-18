@@ -17,6 +17,7 @@ Safety rules (each one protects something you cannot easily undo):
   * The output file must be called .demo-credentials*.json (those names are git-ignored)
     or live outside the project folder, so tokens cannot be committed by accident.
   * An existing output file is never replaced unless you pass --rotate.
+  * If DATABASE_URL (the app) is also set and points at a DIFFERENT database, it refuses.
   * Changing a REMOTE database needs --confirm-remote (the target is shown first; at a keyboard you
     also type the database name).
 """
@@ -29,8 +30,8 @@ from pathlib import Path
 
 import psycopg
 
-from common import (CREDENTIALS_FILE, ROOT, ROSTER, describe_url, get_direct_database_url, hash_token,
-                    is_local_url, require_remote_confirmation, safe_text)
+from common import (CREDENTIALS_FILE, ROOT, ROSTER, check_app_and_direct, connect_timeout_kwargs, describe_url,
+                    get_direct_database_url, hash_token, is_local_url, require_remote_confirmation, safe_text)
 
 SEED_LOCK_KEY = 7270002
 
@@ -72,6 +73,11 @@ def main():
         print(problem)
         return 2
 
+    stop, note = check_app_and_direct(url, modifying=True)
+    if note:
+        print(note)
+    if stop:
+        return 2
     problem = require_remote_confirmation(url, "create credentials in", args.confirm_remote,
                                           interactive=sys.stdin.isatty())
     if problem:
@@ -81,7 +87,7 @@ def main():
     tmp_path = output.with_name(output.name + ".tmp")
     issued = {}
     try:
-        with psycopg.connect(url, autocommit=True) as conn:
+        with psycopg.connect(url, autocommit=True, **connect_timeout_kwargs(url)) as conn:
             with conn.transaction():
                 conn.execute("SELECT pg_advisory_xact_lock(%s)", (SEED_LOCK_KEY,))
                 companies = dict(conn.execute("SELECT slug, id FROM companies").fetchall())
